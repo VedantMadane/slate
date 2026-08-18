@@ -41,7 +41,7 @@ fn default_span() -> u16 {
 }
 
 /// Permissions a plugin declares in plugin.toml.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Permissions {
     #[serde(default)]
     pub network: Vec<String>,

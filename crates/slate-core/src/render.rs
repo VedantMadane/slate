@@ -14,6 +14,7 @@ use slate_plugin_sdk::{Action, Color, WidgetContent, WidgetMetadata};
 use crate::config::ConfigWarning;
 use crate::keybindings::{action_has_reserved_key, HOST_KEYBINDINGS};
 use crate::layout::FocusPosition;
+use crate::marketplace::{InstallState, Marketplace, MarketplaceView};
 
 /// Render a widget's content to a self-contained HTML snippet, preserving the same
 /// colors/styles the widget would show in the real terminal UI. Used to generate
@@ -532,6 +533,269 @@ pub fn render_config_warnings_modal(frame: &mut Frame, area: Rect, warnings: &[C
     );
 }
 
+/// Render the plugin marketplace overlay.
+pub fn render_marketplace(frame: &mut Frame, area: Rect, market: &Marketplace) {
+    let lines = match market.view {
+        MarketplaceView::Confirm => marketplace_confirm_lines(market),
+        MarketplaceView::Registries => marketplace_registry_lines(market),
+        MarketplaceView::Browse => marketplace_browse_lines(market),
+    };
+
+    let title = match market.view {
+        MarketplaceView::Confirm => " Review Permissions ",
+        MarketplaceView::Registries => " Registries ",
+        MarketplaceView::Browse => " Plugin Marketplace ",
+    };
+
+    let width = area.width.min(84);
+    let height = area.height.min((lines.len() as u16).saturating_add(4));
+    let popup_area = Rect::new(
+        area.x.saturating_add(area.width.saturating_sub(width) / 2),
+        area.y
+            .saturating_add(area.height.saturating_sub(height) / 2),
+        width,
+        height,
+    );
+
+    let block = Block::default()
+        .title(title)
+        .title_style(
+            Style::default()
+                .fg(SLATE_CHART)
+                .add_modifier(Modifier::BOLD),
+        )
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::default().fg(SLATE_CHART))
+        .style(Style::default().bg(SLATE_SURFACE).fg(SLATE_TEXT));
+    let inner = block.inner(popup_area);
+
+    frame.render_widget(Clear, popup_area);
+    frame.render_widget(block, popup_area);
+
+    let hint_height = 1;
+    let body = Rect::new(
+        inner.x,
+        inner.y,
+        inner.width,
+        inner.height.saturating_sub(hint_height),
+    );
+    frame.render_widget(
+        Paragraph::new(lines)
+            .style(Style::default().bg(SLATE_SURFACE).fg(SLATE_TEXT))
+            .wrap(Wrap { trim: true }),
+        body,
+    );
+
+    if inner.height > hint_height {
+        let hint_area = Rect::new(inner.x, inner.y + body.height, inner.width, hint_height);
+        let hint = match &market.status {
+            Some(status) => Line::styled(status.clone(), Style::default().fg(RatColor::Yellow)),
+            None => Line::styled(market.hints(), Style::default().fg(SLATE_MUTED)),
+        };
+        frame.render_widget(
+            Paragraph::new(hint).style(Style::default().bg(SLATE_SURFACE)),
+            hint_area,
+        );
+    }
+}
+
+fn marketplace_browse_lines(market: &Marketplace) -> Vec<Line<'static>> {
+    if market.loading {
+        return vec![Line::styled(
+            "Loading registries…",
+            Style::default().fg(SLATE_MUTED),
+        )];
+    }
+
+    let mut lines = Vec::new();
+    if market.searching || !market.query.is_empty() {
+        lines.push(Line::from(vec![
+            Span::styled("search: ", Style::default().fg(SLATE_MUTED)),
+            Span::styled(
+                market.query.clone(),
+                Style::default().fg(SLATE_TEXT).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                if market.searching { "_" } else { "" },
+                Style::default().fg(SLATE_CHART),
+            ),
+        ]));
+        lines.push(Line::default());
+    }
+
+    let visible = market.visible();
+    if visible.is_empty() {
+        lines.push(Line::styled(
+            "No plugins match.",
+            Style::default().fg(SLATE_MUTED),
+        ));
+        return lines;
+    }
+
+    for (index, entry) in visible.iter().enumerate() {
+        let selected = index == market.selected_index();
+        let marker = if selected { "▸ " } else { "  " };
+        let name_style = if selected {
+            Style::default()
+                .fg(SLATE_CHART)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(SLATE_TEXT)
+        };
+
+        let mut spans = vec![
+            Span::styled(marker, Style::default().fg(SLATE_CHART)),
+            Span::styled(entry.name.clone(), name_style),
+        ];
+        if let Some(version) = &entry.latest_version {
+            spans.push(Span::styled(
+                format!(" v{version}"),
+                Style::default().fg(SLATE_MUTED),
+            ));
+        }
+        if entry.in_config {
+            spans.push(Span::styled(
+                "  on dashboard",
+                Style::default().fg(RatColor::Green),
+            ));
+        }
+        let label = entry.state.label();
+        if !label.is_empty() {
+            spans.push(Span::styled(
+                format!("  {label}"),
+                Style::default().fg(state_color(&entry.state)),
+            ));
+        }
+        lines.push(Line::from(spans));
+
+        if selected {
+            lines.push(Line::styled(
+                format!("    {}", entry.description),
+                Style::default().fg(SLATE_MUTED),
+            ));
+        }
+    }
+    lines
+}
+
+fn marketplace_confirm_lines(market: &Marketplace) -> Vec<Line<'static>> {
+    let Some(entry) = market.selected_entry() else {
+        return vec![Line::styled(
+            "Nothing selected.",
+            Style::default().fg(SLATE_MUTED),
+        )];
+    };
+
+    let mut lines = vec![Line::from(vec![
+        Span::styled(
+            entry.name.clone(),
+            Style::default()
+                .fg(SLATE_CHART)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::styled(
+            entry
+                .latest_version
+                .as_ref()
+                .map(|v| format!(" v{v}"))
+                .unwrap_or_default(),
+            Style::default().fg(SLATE_MUTED),
+        ),
+    ])];
+    lines.push(Line::styled(
+        entry.description.clone(),
+        Style::default().fg(SLATE_MUTED),
+    ));
+    lines.push(Line::default());
+    lines.push(Line::styled(
+        "This plugin will be allowed to:",
+        Style::default().fg(SLATE_TEXT),
+    ));
+
+    if entry.permission_lines.is_empty() {
+        lines.push(Line::styled(
+            "  Nothing beyond running sandboxed.",
+            Style::default().fg(RatColor::Green),
+        ));
+    } else {
+        for line in &entry.permission_lines {
+            lines.push(Line::styled(
+                line.clone(),
+                Style::default().fg(RatColor::Yellow),
+            ));
+        }
+    }
+
+    lines.push(Line::default());
+    lines.push(Line::styled(
+        format!("Source: {}", entry.reference),
+        Style::default().fg(SLATE_MUTED),
+    ));
+    lines
+}
+
+fn marketplace_registry_lines(market: &Marketplace) -> Vec<Line<'static>> {
+    if market.registries.is_empty() {
+        return vec![Line::styled(
+            "No registries configured.",
+            Style::default().fg(SLATE_MUTED),
+        )];
+    }
+
+    let mut lines = Vec::new();
+    for (index, registry) in market.registries.iter().enumerate() {
+        let selected = index == market.registry_selected_index();
+        let marker = if selected { "▸ " } else { "  " };
+        let mut spans = vec![
+            Span::styled(marker, Style::default().fg(SLATE_CHART)),
+            Span::styled(
+                registry.name.clone(),
+                if selected {
+                    Style::default()
+                        .fg(SLATE_CHART)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(SLATE_TEXT)
+                },
+            ),
+        ];
+        match (&registry.error, registry.plugin_count) {
+            (Some(error), _) => spans.push(Span::styled(
+                format!("  {error}"),
+                Style::default().fg(RatColor::Red),
+            )),
+            (None, Some(count)) => spans.push(Span::styled(
+                format!("  {count} plugins"),
+                Style::default().fg(SLATE_MUTED),
+            )),
+            (None, None) => {}
+        }
+        lines.push(Line::from(spans));
+        lines.push(Line::styled(
+            format!("    {}", registry.url),
+            Style::default().fg(SLATE_MUTED),
+        ));
+    }
+
+    lines.push(Line::default());
+    lines.push(Line::styled(
+        "Add or remove registries with `slate registry add|remove`.",
+        Style::default().fg(SLATE_MUTED),
+    ));
+    lines
+}
+
+fn state_color(state: &InstallState) -> RatColor {
+    match state {
+        InstallState::Installed { .. } => RatColor::Green,
+        InstallState::UpdateAvailable { .. } => RatColor::Yellow,
+        InstallState::Failed { .. } => RatColor::Red,
+        InstallState::Working => RatColor::Cyan,
+        InstallState::NotInstalled => SLATE_MUTED,
+    }
+}
+
 fn keybinding_line(key: &str, label: &str) -> Line<'static> {
     Line::from(vec![
         Span::styled(
@@ -623,6 +887,237 @@ mod tests {
             rendered.push('\n');
         }
         rendered
+    }
+
+    /// Render the marketplace overlay and return its text.
+    fn render_marketplace_to_string(market: &Marketplace) -> String {
+        let (width, height) = (90u16, 24u16);
+        let backend = TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| {
+                render_marketplace(frame, Rect::new(0, 0, width, height), market);
+            })
+            .unwrap();
+
+        let buffer = terminal.backend().buffer();
+        let mut rendered = String::new();
+        for y in 0..height {
+            for x in 0..width {
+                rendered.push_str(buffer[(x, y)].symbol());
+            }
+            rendered.push('\n');
+        }
+        rendered
+    }
+
+    fn market_entry(name: &str, state: InstallState) -> crate::marketplace::MarketplaceEntry {
+        crate::marketplace::MarketplaceEntry {
+            reference: format!("plugin:official/{name}"),
+            registry: "official".to_string(),
+            name: name.to_string(),
+            description: format!("{name} does things"),
+            tags: vec!["utility".to_string()],
+            latest_version: Some("1.2.0".to_string()),
+            permission_lines: vec!["  Network access: api.example".to_string()],
+            state,
+            in_config: false,
+        }
+    }
+
+    #[test]
+    fn marketplace_shows_a_loading_state_before_entries_arrive() {
+        let market = Marketplace::new();
+        let rendered = render_marketplace_to_string(&market);
+        assert!(rendered.contains("Loading"));
+        assert!(rendered.contains("Plugin Marketplace"));
+    }
+
+    #[test]
+    fn marketplace_lists_plugins_with_versions_and_state() {
+        let mut market = Marketplace::new();
+        market.set_entries(vec![
+            market_entry("slate/weather", InstallState::NotInstalled),
+            market_entry(
+                "slate/github",
+                InstallState::Installed {
+                    version: "1.0.0".to_string(),
+                },
+            ),
+        ]);
+
+        let rendered = render_marketplace_to_string(&market);
+        assert!(rendered.contains("slate/weather"));
+        assert!(rendered.contains("v1.2.0"));
+        assert!(rendered.contains("installed 1.0.0"));
+        // The selected row shows its description.
+        assert!(rendered.contains("does things"));
+    }
+
+    #[test]
+    fn marketplace_marks_plugins_already_on_the_dashboard() {
+        let mut market = Marketplace::new();
+        let mut entry = market_entry("slate/weather", InstallState::NotInstalled);
+        entry.in_config = true;
+        market.set_entries(vec![entry]);
+
+        assert!(render_marketplace_to_string(&market).contains("on dashboard"));
+    }
+
+    #[test]
+    fn marketplace_shows_update_and_failure_states() {
+        let mut market = Marketplace::new();
+        market.set_entries(vec![
+            market_entry(
+                "slate/weather",
+                InstallState::UpdateAvailable {
+                    installed: "1.0.0".to_string(),
+                    latest: "1.2.0".to_string(),
+                },
+            ),
+            market_entry(
+                "slate/github",
+                InstallState::Failed {
+                    message: "network".to_string(),
+                },
+            ),
+            market_entry("slate/clock", InstallState::Working),
+        ]);
+
+        let rendered = render_marketplace_to_string(&market);
+        assert!(rendered.contains("available"));
+        assert!(rendered.contains("failed"));
+        assert!(rendered.contains("working"));
+    }
+
+    #[test]
+    fn marketplace_shows_the_search_query() {
+        let mut market = Marketplace::new();
+        market.set_entries(vec![market_entry(
+            "slate/weather",
+            InstallState::NotInstalled,
+        )]);
+        market.handle_key(crate::marketplace::MarketplaceKey::Char('/'));
+        market.handle_key(crate::marketplace::MarketplaceKey::Char('w'));
+
+        let rendered = render_marketplace_to_string(&market);
+        assert!(rendered.contains("search:"));
+        assert!(rendered.contains("filter"));
+    }
+
+    #[test]
+    fn marketplace_reports_when_nothing_matches() {
+        let mut market = Marketplace::new();
+        market.set_entries(vec![market_entry(
+            "slate/weather",
+            InstallState::NotInstalled,
+        )]);
+        market.query = "zzzz".to_string();
+
+        assert!(render_marketplace_to_string(&market).contains("No plugins match"));
+    }
+
+    #[test]
+    fn marketplace_confirm_view_lists_the_permissions() {
+        let mut market = Marketplace::new();
+        market.set_entries(vec![market_entry(
+            "slate/weather",
+            InstallState::NotInstalled,
+        )]);
+        market.handle_key(crate::marketplace::MarketplaceKey::Enter);
+
+        let rendered = render_marketplace_to_string(&market);
+        assert!(rendered.contains("Review Permissions"));
+        assert!(rendered.contains("allowed to"));
+        assert!(rendered.contains("api.example"));
+        assert!(rendered.contains("approve"));
+    }
+
+    #[test]
+    fn marketplace_confirm_view_calls_out_a_plugin_with_no_permissions() {
+        let mut market = Marketplace::new();
+        let mut entry = market_entry("slate/clock", InstallState::NotInstalled);
+        entry.permission_lines.clear();
+        market.set_entries(vec![entry]);
+        market.handle_key(crate::marketplace::MarketplaceKey::Enter);
+
+        assert!(render_marketplace_to_string(&market).contains("Nothing beyond"));
+    }
+
+    #[test]
+    fn marketplace_confirm_view_handles_an_empty_list() {
+        let mut market = Marketplace::new();
+        market.set_entries(vec![]);
+        market.view = crate::marketplace::MarketplaceView::Confirm;
+
+        assert!(render_marketplace_to_string(&market).contains("Nothing selected"));
+    }
+
+    #[test]
+    fn marketplace_registry_view_shows_counts_and_errors() {
+        let mut market = Marketplace::new();
+        market.set_entries(vec![]);
+        market.set_registries(vec![
+            crate::marketplace::RegistryRow {
+                name: "official".to_string(),
+                url: "https://example.test/index.toml".to_string(),
+                plugin_count: Some(4),
+                error: None,
+            },
+            crate::marketplace::RegistryRow {
+                name: "work".to_string(),
+                url: "https://work.test/index.toml".to_string(),
+                plugin_count: None,
+                error: Some("unreachable".to_string()),
+            },
+        ]);
+        market.handle_key(crate::marketplace::MarketplaceKey::Char('g'));
+
+        let rendered = render_marketplace_to_string(&market);
+        assert!(rendered.contains("Registries"));
+        assert!(rendered.contains("4 plugins"));
+        assert!(rendered.contains("unreachable"));
+        assert!(rendered.contains("example.test"));
+    }
+
+    #[test]
+    fn marketplace_registry_view_handles_no_registries() {
+        let mut market = Marketplace::new();
+        market.set_entries(vec![]);
+        market.view = crate::marketplace::MarketplaceView::Registries;
+
+        assert!(render_marketplace_to_string(&market).contains("No registries"));
+    }
+
+    #[test]
+    fn marketplace_shows_a_status_message_instead_of_hints() {
+        let mut market = Marketplace::new();
+        market.set_entries(vec![market_entry(
+            "slate/weather",
+            InstallState::NotInstalled,
+        )]);
+        market.status = Some("Installed something".to_string());
+
+        assert!(render_marketplace_to_string(&market).contains("Installed something"));
+    }
+
+    #[test]
+    fn marketplace_renders_in_a_tiny_terminal_without_panicking() {
+        let mut market = Marketplace::new();
+        market.set_entries(vec![market_entry(
+            "slate/weather",
+            InstallState::NotInstalled,
+        )]);
+
+        for (width, height) in [(1u16, 1u16), (10, 3), (20, 2)] {
+            let backend = TestBackend::new(width, height);
+            let mut terminal = Terminal::new(backend).unwrap();
+            terminal
+                .draw(|frame| {
+                    render_marketplace(frame, Rect::new(0, 0, width, height), &market);
+                })
+                .unwrap();
+        }
     }
 
     fn render_warnings_modal_to_string(warnings: &[ConfigWarning]) -> String {

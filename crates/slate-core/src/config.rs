@@ -13,6 +13,10 @@ pub struct SlateConfig {
     pub layout: LayoutConfig,
     #[serde(default = "Vec::new")]
     pub widget: Vec<WidgetEntry>,
+    /// Extra plugin registries. The official registry is always available and does
+    /// not need to be declared; declaring it by name overrides its URL.
+    #[serde(default = "Vec::new", rename = "registry")]
+    pub registries: Vec<RegistryEntry>,
     #[serde(default)]
     pub updates: UpdateConfig,
 }
@@ -78,6 +82,32 @@ pub struct WidgetEntry {
     /// own cell rather than preventing the whole dashboard from loading.
     #[serde(skip)]
     pub settings_error: Option<String>,
+}
+
+/// A plugin registry the user has configured.
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+pub struct RegistryEntry {
+    /// Short name used to qualify plugin references: `plugin:<name>/<publisher>/<plugin>`.
+    pub name: String,
+    /// URL or local path of the registry's generated `index.toml`.
+    pub url: String,
+}
+
+/// Name of the registry that is always available without configuration.
+pub const OFFICIAL_REGISTRY_NAME: &str = "official";
+
+/// Index URL for the built-in official registry.
+pub const OFFICIAL_REGISTRY_URL: &str =
+    "https://raw.githubusercontent.com/Seanstoppable/slate/main/registry/index.toml";
+
+impl RegistryEntry {
+    /// The official registry, present even when the user configures nothing.
+    pub fn official() -> Self {
+        Self {
+            name: OFFICIAL_REGISTRY_NAME.to_string(),
+            url: OFFICIAL_REGISTRY_URL.to_string(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -243,7 +273,51 @@ impl SlateConfig {
                 self.layout.cols
             );
         }
+
+        let mut seen: Vec<&str> = Vec::new();
+        for registry in &self.registries {
+            if registry.name.trim().is_empty() {
+                anyhow::bail!("Invalid config: [[registry]] entry is missing a name");
+            }
+            if registry.url.trim().is_empty() {
+                anyhow::bail!(
+                    "Invalid config: registry '{}' is missing a url",
+                    registry.name
+                );
+            }
+            if seen.contains(&registry.name.as_str()) {
+                anyhow::bail!(
+                    "Invalid config: registry '{}' is declared more than once",
+                    registry.name
+                );
+            }
+            seen.push(&registry.name);
+        }
         Ok(())
+    }
+
+    /// All registries available to this config, official first.
+    ///
+    /// The official registry is built in rather than configured, so browsing and
+    /// installing plugins works on a fresh install with an empty config. Declaring a
+    /// registry named `official` overrides its URL rather than adding a duplicate.
+    pub fn effective_registries(&self) -> Vec<RegistryEntry> {
+        let mut registries = vec![RegistryEntry::official()];
+        for entry in &self.registries {
+            if entry.name == OFFICIAL_REGISTRY_NAME {
+                registries[0] = entry.clone();
+            } else {
+                registries.push(entry.clone());
+            }
+        }
+        registries
+    }
+
+    /// Look up a configured registry by name.
+    pub fn registry(&self, name: &str) -> Option<RegistryEntry> {
+        self.effective_registries()
+            .into_iter()
+            .find(|r| r.name == name)
     }
 
     /// Non-fatal configuration problems, in widget declaration order.
@@ -815,5 +889,119 @@ check_interval = "weekly"
         assert_eq!(config.updates.check_interval, "weekly");
         assert!(config.updates.notify);
         assert!(!config.updates.auto_update);
+    }
+
+    #[test]
+    fn official_registry_is_available_without_configuration() {
+        let config = SlateConfig::parse("").unwrap();
+
+        assert!(config.registries.is_empty());
+        let effective = config.effective_registries();
+        assert_eq!(effective.len(), 1);
+        assert_eq!(effective[0].name, OFFICIAL_REGISTRY_NAME);
+        assert_eq!(effective[0].url, OFFICIAL_REGISTRY_URL);
+    }
+
+    #[test]
+    fn extra_registries_are_appended_after_official() {
+        let config = SlateConfig::parse(
+            r#"
+[[registry]]
+name = "work"
+url = "file:///srv/work-registry/index.toml"
+"#,
+        )
+        .unwrap();
+
+        let effective = config.effective_registries();
+        assert_eq!(effective.len(), 2);
+        assert_eq!(effective[0].name, "official");
+        assert_eq!(effective[1].name, "work");
+        assert_eq!(effective[1].url, "file:///srv/work-registry/index.toml");
+    }
+
+    #[test]
+    fn declaring_official_overrides_its_url_without_duplicating() {
+        let config = SlateConfig::parse(
+            r#"
+[[registry]]
+name = "official"
+url = "https://mirror.example/index.toml"
+"#,
+        )
+        .unwrap();
+
+        let effective = config.effective_registries();
+        assert_eq!(effective.len(), 1);
+        assert_eq!(effective[0].name, "official");
+        assert_eq!(effective[0].url, "https://mirror.example/index.toml");
+    }
+
+    #[test]
+    fn registry_lookup_finds_official_and_configured_entries() {
+        let config = SlateConfig::parse(
+            r#"
+[[registry]]
+name = "work"
+url = "https://work.example/index.toml"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            config.registry("official").unwrap().url,
+            OFFICIAL_REGISTRY_URL
+        );
+        assert_eq!(
+            config.registry("work").unwrap().url,
+            "https://work.example/index.toml"
+        );
+        assert!(config.registry("missing").is_none());
+    }
+
+    #[test]
+    fn rejects_duplicate_registry_names() {
+        let err = SlateConfig::parse(
+            r#"
+[[registry]]
+name = "work"
+url = "https://a.example/index.toml"
+
+[[registry]]
+name = "work"
+url = "https://b.example/index.toml"
+"#,
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("declared more than once"));
+    }
+
+    #[test]
+    fn rejects_registry_without_url() {
+        let err = SlateConfig::parse(
+            r#"
+[[registry]]
+name = "work"
+url = "   "
+"#,
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("missing a url"));
+    }
+
+    #[test]
+    fn rejects_registry_without_name() {
+        let err = SlateConfig::parse(
+            r#"
+[[registry]]
+name = "  "
+url = "https://work.example/index.toml"
+"#,
+        )
+        .unwrap_err();
+
+        assert!(err.to_string().contains("missing a name"));
     }
 }

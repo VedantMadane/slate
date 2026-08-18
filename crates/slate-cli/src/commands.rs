@@ -1,14 +1,23 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use axum::{extract::State, response::Html, routing::get, Json, Router};
-use slate_core::{App, Dashboard, DashboardSnapshot, SlateConfig};
+use slate_core::{config_writer, App, Dashboard, DashboardSnapshot, SlateConfig};
 use slate_plugin_host::{resolve_network_permissions, LuaPlugin, WasmPlugin};
-use slate_plugin_manager::{Lockfile, PluginInstaller, Registry};
+use slate_plugin_manager::cache::RegistryCache;
+use slate_plugin_manager::install::PluginInstaller;
+use slate_plugin_manager::lockfile::Lockfile;
+use slate_plugin_manager::prompt;
+use slate_plugin_manager::publisher::RegistrySource;
+use slate_plugin_manager::resolver::{self, VersionReq};
+use slate_plugin_manager::update as update_check;
 use slate_plugin_sdk::{Permissions, WidgetConfig, WidgetContent, WidgetMetadata};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::builtins;
+use crate::marketplace_host;
+use crate::ops;
+use crate::package as package_mod;
 
 /// A placeholder widget shown when a plugin fails to load.
 struct ErrorWidget {
@@ -105,37 +114,39 @@ fn try_load_widget(
             )
         }
     } else {
-        // GitHub-sourced WASM plugin
-        let plugin_name = entry
-            .widget_type
-            .split('/')
-            .next_back()
-            .unwrap_or(&entry.widget_type);
-
+        // Registry-sourced plugin, installed with its published manifest alongside.
+        let plugin_ref = slate_plugin_manager::PluginRef::parse(&entry.widget_type)?;
         let plugins_dir = PluginInstaller::default_dir()?;
-        let wasm_path = plugins_dir
-            .join(plugin_name)
-            .join(format!("{}.wasm", plugin_name));
+        let installer = PluginInstaller::new(plugins_dir);
+        let wasm_path = installer
+            .plugin_dir(&plugin_ref.publisher, &plugin_ref.name)
+            .join(format!("{}.wasm", plugin_ref.name));
 
-        if wasm_path.exists() {
-            let manifest = read_plugin_manifest(&wasm_path);
-            check_os_support(&wasm_path)?;
-            let permissions = manifest
-                .as_ref()
-                .map(|manifest| manifest.permissions.clone())
-                .unwrap_or_default();
-            let mut widget = WasmPlugin::from_file(
-                &wasm_path,
-                resolve_network_permissions(permissions, &widget_config),
-            )?;
-            slate_plugin_sdk::Widget::init(&mut widget, widget_config);
-            Ok(Box::new(widget))
-        } else {
+        if !wasm_path.exists() {
             anyhow::bail!(
-                "Plugin '{}' not installed. Run `slate install` first.",
+                "Plugin '{}' is not installed. Run `slate install` first.",
                 entry.widget_type
-            )
+            );
         }
+
+        // The published manifest is authoritative for permissions: it is what the
+        // user approved and what the lockfile hashes.
+        let manifest = installer.installed_manifest(&plugin_ref.publisher, &plugin_ref.name)?;
+        if !manifest.supports_os(current_os()) {
+            anyhow::bail!(
+                "Plugin '{}' does not support {} (supports: {})",
+                entry.widget_type,
+                current_os(),
+                manifest.os.join(", ")
+            );
+        }
+
+        let mut widget = WasmPlugin::from_file(
+            &wasm_path,
+            resolve_network_permissions(manifest.permissions.clone(), &widget_config),
+        )?;
+        slate_plugin_sdk::Widget::init(&mut widget, widget_config);
+        Ok(Box::new(widget))
     }
 }
 
@@ -228,16 +239,6 @@ fn border_color_for(entry: &slate_core::config::WidgetEntry) -> Option<slate_plu
         .and_then(parse_color)
 }
 
-/// Whether a widget type refers to an installable (non-builtin, non-Lua) plugin.
-fn is_installable(widget_type: &str) -> bool {
-    !widget_type.starts_with("builtin:") && !widget_type.starts_with("lua:")
-}
-
-/// Short display name for a plugin source such as `github.com/owner/repo`.
-fn plugin_display_name(widget_type: &str) -> &str {
-    widget_type.split('/').next_back().unwrap_or(widget_type)
-}
-
 fn build_dashboard(config: SlateConfig) -> Dashboard {
     let mut dashboard = Dashboard::new(config.clone());
 
@@ -263,14 +264,24 @@ fn build_dashboard(config: SlateConfig) -> Dashboard {
 
 /// Run the dashboard.
 pub async fn run(config_path: Option<&str>) -> Result<()> {
-    let config = match config_path {
-        Some(path) => SlateConfig::load_from(Path::new(path))?,
-        None => SlateConfig::load_default()?,
+    let path = match config_path {
+        Some(path) => std::path::PathBuf::from(path),
+        None => SlateConfig::default_path()?,
     };
+    let config = SlateConfig::load_from(&path)?;
+
+    let mut host = marketplace_host::MarketplaceHost::new(config.clone(), path)?;
     let dashboard = build_dashboard(config);
     let mut app = App::from_dashboard(dashboard);
 
-    app.run()
+    // The marketplace performs network IO, so it borrows the caller's runtime
+    // rather than spawning one per request.
+    let handle = tokio::runtime::Handle::current();
+    let mut handler = move |market: &mut slate_core::Marketplace, request| {
+        handle.block_on(marketplace_host::handle_request(&mut host, market, request));
+    };
+
+    app.run_with_handler(&mut handler)
 }
 
 #[derive(Clone)]
@@ -332,71 +343,191 @@ pub async fn serve(config_path: Option<&str>, host: &str, port: u16) -> Result<(
     Ok(())
 }
 
-/// Install all declared plugins.
-pub async fn install() -> Result<()> {
+/// Install declared plugins, or one named plugin.
+pub async fn install(plugin: Option<&str>, locked: bool, yes: bool) -> Result<()> {
     let config = SlateConfig::load_default()?;
     let installer = PluginInstaller::new(PluginInstaller::default_dir()?);
     let mut lockfile = Lockfile::load_default()?;
+    let cache = RegistryCache::new(RegistryCache::default_dir()?);
 
-    for entry in &config.widget {
-        if is_installable(&entry.widget_type) {
-            println!("Installing {}...", entry.widget_type);
-            match installer.install(&entry.widget_type, None).await {
-                Ok(installed) => {
-                    lockfile.lock(
-                        &installed.name,
-                        slate_plugin_manager::lockfile::LockedPlugin {
-                            source: installed.source,
-                            version: installed.version.clone(),
-                            sha256: installed.sha256,
-                            permissions_hash: None,
-                        },
-                    );
-                    println!("  ✓ {} v{}", installed.name, installed.version);
-                }
-                Err(e) => {
-                    eprintln!("  ✗ Failed: {}", e);
-                }
+    if locked {
+        if plugin.is_some() {
+            anyhow::bail!("`--locked` installs the whole lockfile and takes no plugin argument");
+        }
+        let installed = ops::install_locked(&lockfile, &installer).await?;
+        for entry in &installed {
+            println!("  ✓ {} v{}", entry.name, entry.version);
+        }
+        println!("Installed {} plugin(s) from the lockfile.", installed.len());
+        return Ok(());
+    }
+
+    let targets: Vec<(slate_plugin_manager::PluginRef, VersionReq)> = match plugin {
+        Some(arg) => {
+            let parsed = ops::PluginArg::parse(arg)?;
+            vec![(parsed.plugin_ref, parsed.version)]
+        }
+        None => ops::declared_plugins(&config)?
+            .into_iter()
+            .map(|r| (r, VersionReq::Latest))
+            .collect(),
+    };
+
+    if targets.is_empty() {
+        println!("No registry plugins are declared in the config.");
+        return Ok(());
+    }
+
+    let mut failures = 0;
+    for (plugin_ref, version) in targets {
+        let reference = plugin_ref.to_config_string();
+        match install_one(
+            &plugin_ref,
+            &version,
+            &config,
+            &cache,
+            &installer,
+            &mut lockfile,
+            yes,
+        )
+        .await
+        {
+            Ok(Some(installed)) => println!("  ✓ {} v{}", installed.name, installed.version),
+            Ok(None) => {}
+            Err(e) => {
+                failures += 1;
+                eprintln!("  ✗ {reference}: {e:#}");
             }
         }
     }
 
     lockfile.save_default()?;
+    if failures > 0 {
+        anyhow::bail!("{failures} plugin(s) failed to install");
+    }
     println!("Done. Lockfile updated.");
     Ok(())
 }
 
-/// Update plugins to latest versions.
-pub async fn update() -> Result<()> {
+/// Resolve, confirm, and install a single plugin.
+///
+/// Returns `Ok(None)` when the user declined or nothing needed doing.
+#[allow(clippy::too_many_arguments)]
+async fn install_one(
+    plugin_ref: &slate_plugin_manager::PluginRef,
+    version: &VersionReq,
+    config: &SlateConfig,
+    cache: &RegistryCache,
+    installer: &PluginInstaller,
+    lockfile: &mut Lockfile,
+    yes: bool,
+) -> Result<Option<slate_plugin_manager::install::InstalledPlugin>> {
+    let registry = ops::load_registry(config, cache, &plugin_ref.registry, false).await?;
+    let plan = ops::plan_install(plugin_ref, version, &registry, installer, lockfile).await?;
+
+    if let Some(warning) = &plan.resolved.yank_warning {
+        eprintln!("  ! {warning}");
+    }
+
+    if plan.is_noop(lockfile) {
+        println!(
+            "  = {} v{} already installed",
+            plan.resolved.plugin.name, plan.manifest.version
+        );
+        return Ok(None);
+    }
+
+    if plan.needs_confirmation() && !yes && !confirm_permissions(&plan)? {
+        println!("  - Skipped {}", plan.resolved.plugin.name);
+        return Ok(None);
+    }
+
+    Ok(Some(ops::apply_install(&plan, installer, lockfile).await?))
+}
+
+/// Show what a plugin is asking for and ask the user to approve it.
+fn confirm_permissions(plan: &ops::InstallPlan) -> Result<bool> {
+    let text = match &plan.previous_permissions {
+        Some(previous) => prompt::update_prompt(
+            &plan.resolved.plugin.name,
+            &previous_version_label(plan),
+            &plan.manifest.version,
+            &plan.permissions.diff(previous),
+        ),
+        None => prompt::install_prompt(
+            &plan.resolved.plugin.name,
+            &plan.manifest.version,
+            &plan.permissions,
+        ),
+    };
+    println!("\n{text}\n");
+    read_yes_no("Continue? [y/N] ")
+}
+
+fn previous_version_label(plan: &ops::InstallPlan) -> String {
+    plan.resolved
+        .plugin
+        .versions
+        .iter()
+        .find(|v| v.permission_set() == plan.previous_permissions.clone().unwrap_or_default())
+        .map(|v| v.version.clone())
+        .unwrap_or_else(|| "installed".to_string())
+}
+
+/// Read a yes/no answer from stdin, defaulting to no.
+#[cfg(not(test))]
+fn read_yes_no(prompt_text: &str) -> Result<bool> {
+    use std::io::Write;
+    print!("{prompt_text}");
+    std::io::stdout().flush()?;
+
+    let mut answer = String::new();
+    std::io::stdin().read_line(&mut answer)?;
+    Ok(matches!(answer.trim().to_lowercase().as_str(), "y" | "yes"))
+}
+
+/// Tests never install interactively, so confirmation is refused rather than
+/// blocking on stdin.
+#[cfg(test)]
+fn read_yes_no(_prompt_text: &str) -> Result<bool> {
+    Ok(false)
+}
+
+/// Update plugins to the latest published versions.
+pub async fn update(plugin: Option<&str>, yes: bool) -> Result<()> {
     let config = SlateConfig::load_default()?;
     let installer = PluginInstaller::new(PluginInstaller::default_dir()?);
     let mut lockfile = Lockfile::load_default()?;
+    let cache = RegistryCache::new(RegistryCache::default_dir()?);
 
-    for entry in &config.widget {
-        if is_installable(&entry.widget_type) {
-            let plugin_name = plugin_display_name(&entry.widget_type);
-            print!("Updating {}...", plugin_name);
-            match installer.install(&entry.widget_type, None).await {
-                Ok(installed) => {
-                    let old_version = lockfile
-                        .get(&installed.name)
-                        .map(|l| l.version.clone())
-                        .unwrap_or_else(|| "new".to_string());
-                    lockfile.lock(
-                        &installed.name,
-                        slate_plugin_manager::lockfile::LockedPlugin {
-                            source: installed.source,
-                            version: installed.version.clone(),
-                            sha256: installed.sha256,
-                            permissions_hash: None,
-                        },
-                    );
-                    println!(" {} → {}", old_version, installed.version);
+    let targets: Vec<slate_plugin_manager::PluginRef> = match plugin {
+        Some(arg) => vec![ops::PluginArg::parse(arg)?.plugin_ref],
+        None => ops::declared_plugins(&config)?,
+    };
+
+    for plugin_ref in targets {
+        let reference = plugin_ref.to_config_string();
+        let before = lockfile.get(&reference).map(|l| l.version.clone());
+
+        match install_one(
+            &plugin_ref,
+            &VersionReq::Latest,
+            &config,
+            &cache,
+            &installer,
+            &mut lockfile,
+            yes,
+        )
+        .await
+        {
+            Ok(Some(installed)) => match before {
+                Some(before) => {
+                    println!("  ✓ {} {} → {}", installed.name, before, installed.version)
                 }
-                Err(e) => {
-                    println!(" failed: {}", e);
-                }
-            }
+                None => println!("  ✓ {} v{}", installed.name, installed.version),
+            },
+            Ok(None) => {}
+            Err(e) => eprintln!("  ✗ {reference}: {e:#}"),
         }
     }
 
@@ -406,22 +537,37 @@ pub async fn update() -> Result<()> {
 
 /// Show available updates.
 pub async fn outdated() -> Result<()> {
+    let config = SlateConfig::load_default()?;
     let lockfile = Lockfile::load_default()?;
-    let installer = PluginInstaller::new(PluginInstaller::default_dir()?);
-    let checker = slate_plugin_manager::update::UpdateChecker::new(installer);
-    let updates = checker.check_outdated(&lockfile).await?;
+    let cache = RegistryCache::new(RegistryCache::default_dir()?);
 
-    if updates.is_empty() {
+    let (registries, problems) = ops::load_registries(&config, &cache, true).await;
+    for (name, message) in &problems {
+        eprintln!("! registry '{name}': {message}");
+    }
+
+    let report = update_check::check_outdated(&lockfile, &registries, resolver::current_os());
+
+    if report.updates.is_empty() {
         println!("All plugins are up to date.");
     } else {
-        println!("{:<20} {:<12} {:<12} Source", "Plugin", "Current", "Latest");
-        println!("{}", "-".repeat(70));
-        for update in &updates {
+        println!("{:<40} {:<12} {:<12} ", "Plugin", "Current", "Latest");
+        println!("{}", "-".repeat(78));
+        for update in &report.updates {
+            let flag = if update.permissions_changed {
+                "permissions changed"
+            } else {
+                ""
+            };
             println!(
-                "{:<20} {:<12} {:<12} {}",
-                update.name, update.current_version, update.latest_version, update.source
+                "{:<40} {:<12} {:<12} {}",
+                update.reference, update.current_version, update.latest_version, flag
             );
         }
+    }
+
+    for problem in &report.problems {
+        eprintln!("! {}: {}", problem.reference, problem.message);
     }
     Ok(())
 }
@@ -434,15 +580,71 @@ pub async fn list() -> Result<()> {
     let installed = installer.list_installed()?;
     if installed.is_empty() {
         println!("No plugins installed.");
-    } else {
-        println!("{:<20} {:<12} Source", "Plugin", "Version");
-        println!("{}", "-".repeat(60));
-        for name in &installed {
-            if let Some(locked) = lockfile.get(name) {
-                println!("{:<20} {:<12} {}", name, locked.version, locked.source);
-            } else {
-                println!("{:<20} {:<12} unlocked", name, "?");
-            }
+        return Ok(());
+    }
+
+    println!("{:<28} {:<12} Registry", "Plugin", "Version");
+    println!("{}", "-".repeat(60));
+    for name in &installed {
+        match lockfile.plugins.values().find(|l| l.name == *name) {
+            Some(locked) => println!("{:<28} {:<12} {}", name, locked.version, locked.registry),
+            None => println!("{:<28} {:<12} unlocked", name, "?"),
+        }
+    }
+    Ok(())
+}
+
+/// Show details about a plugin in a registry.
+pub async fn info(plugin: &str) -> Result<()> {
+    let config = SlateConfig::load_default()?;
+    let cache = RegistryCache::new(RegistryCache::default_dir()?);
+    let arg = ops::PluginArg::parse(plugin)?;
+    let registry = ops::load_registry(&config, &cache, &arg.plugin_ref.registry, false).await?;
+
+    let qualified = arg.plugin_ref.qualified_name();
+    let entry = registry.plugin(&qualified).with_context(|| {
+        format!(
+            "Plugin '{qualified}' was not found in registry '{}'",
+            arg.plugin_ref.registry
+        )
+    })?;
+
+    println!("{}", entry.name);
+    println!("  {}", entry.description);
+    if let Some(homepage) = &entry.homepage {
+        println!("  homepage: {homepage}");
+    }
+    if let Some(license) = &entry.license {
+        println!("  license:  {license}");
+    }
+    if !entry.authors.is_empty() {
+        println!("  authors:  {}", entry.authors.join(", "));
+    }
+    if !entry.tags.is_empty() {
+        println!("  tags:     {}", entry.tags.join(", "));
+    }
+
+    println!("\nVersions:");
+    for version in &entry.versions {
+        let mut notes = Vec::new();
+        if version.yanked {
+            notes.push("yanked".to_string());
+        }
+        if !version.supports_os(resolver::current_os()) {
+            notes.push(format!("not for {}", resolver::current_os()));
+        }
+        let suffix = if notes.is_empty() {
+            String::new()
+        } else {
+            format!(" ({})", notes.join(", "))
+        };
+        println!("  {}{}", version.version, suffix);
+    }
+
+    if let Some(latest) = entry.latest_installable(resolver::current_os()) {
+        println!("\nPermissions for v{}:", latest.version);
+        for line in prompt::describe(&latest.permission_set()) {
+            println!("{line}");
         }
     }
     Ok(())
@@ -453,11 +655,106 @@ pub async fn remove(name: &str) -> Result<()> {
     let installer = PluginInstaller::new(PluginInstaller::default_dir()?);
     let mut lockfile = Lockfile::load_default()?;
 
-    installer.remove(name)?;
-    lockfile.unlock(name);
+    ops::remove_plugin(name, &installer, &mut lockfile)?;
     lockfile.save_default()?;
 
-    println!("Removed '{}'", name);
+    println!("Removed '{name}'");
+    Ok(())
+}
+
+/// List configured registries.
+pub async fn registry_list() -> Result<()> {
+    let config = SlateConfig::load_default()?;
+    println!("{:<16} URL", "Name");
+    println!("{}", "-".repeat(70));
+    for entry in config.effective_registries() {
+        println!("{:<16} {}", entry.name, entry.url);
+    }
+    Ok(())
+}
+
+/// Add a registry to the config.
+pub async fn registry_add(name: &str, url: &str) -> Result<()> {
+    let path = SlateConfig::default_path()?;
+    let mut doc = config_writer::load_document(&path)?;
+    config_writer::add_registry(&mut doc, name, url)?;
+    config_writer::save_document(&path, &doc)?;
+
+    // Fetch immediately so a typo surfaces now rather than at next launch.
+    let cache = RegistryCache::new(RegistryCache::default_dir()?);
+    match cache.get(name, url, true).await {
+        Ok(registry) => println!(
+            "Added registry '{name}' ({} plugins).",
+            registry.plugins.len()
+        ),
+        Err(e) => eprintln!("Added registry '{name}', but its index could not be read: {e:#}"),
+    }
+    Ok(())
+}
+
+/// Remove a registry from the config.
+pub async fn registry_remove(name: &str) -> Result<()> {
+    let path = SlateConfig::default_path()?;
+    let mut doc = config_writer::load_document(&path)?;
+    if !config_writer::remove_registry(&mut doc, name)? {
+        anyhow::bail!("Registry '{name}' is not declared in the config");
+    }
+    config_writer::save_document(&path, &doc)?;
+
+    let cache = RegistryCache::new(RegistryCache::default_dir()?);
+    let _ = cache.invalidate(name);
+    println!("Removed registry '{name}'");
+    Ok(())
+}
+
+/// Regenerate index.toml from a registry checkout.
+pub fn registry_build(path: Option<&str>) -> Result<()> {
+    let root = path
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().expect("current directory"));
+
+    let source = RegistrySource::load(&root)?;
+    // Deliberately not stamped with the current time: CI verifies the committed
+    // index by regenerating it and diffing, which only works if the output is
+    // reproducible. `generated_at` is carried through from registry.toml instead.
+    let index = source.write_index(&root, None)?;
+    println!(
+        "Wrote {} with {} plugin(s).",
+        root.join("index.toml").display(),
+        index.plugins.len()
+    );
+    Ok(())
+}
+
+/// Search configured registries.
+pub async fn search(query: &str) -> Result<()> {
+    let config = SlateConfig::load_default()?;
+    let lockfile = Lockfile::load_default()?;
+    let cache = RegistryCache::new(RegistryCache::default_dir()?);
+
+    let (registries, problems) = ops::load_registries(&config, &cache, false).await;
+    for (name, message) in &problems {
+        eprintln!("! registry '{name}': {message}");
+    }
+
+    let hits = ops::search(&registries, &lockfile, query, resolver::current_os());
+    if hits.is_empty() {
+        println!("No plugins found for '{query}'.");
+        return Ok(());
+    }
+
+    for hit in &hits {
+        let state = match (&hit.installed_version, &hit.latest_version) {
+            (Some(installed), Some(latest)) if installed != latest => {
+                format!(" [installed {installed}, update {latest}]")
+            }
+            (Some(installed), _) => format!(" [installed {installed}]"),
+            (None, Some(latest)) => format!(" [v{latest}]"),
+            (None, None) => " [unavailable for this platform]".to_string(),
+        };
+        println!("  {}{}", hit.reference(), state);
+        println!("    {}", hit.description);
+    }
     Ok(())
 }
 
@@ -566,25 +863,77 @@ pub fn on_blur(_input: String) -> FnResult<String> {
     Ok(())
 }
 
-/// Search the plugin registry.
-pub async fn search(query: &str) -> Result<()> {
-    println!("Searching registry for '{}'...", query);
-    let registry = Registry::fetch(None).await?;
-    let results = registry.search(query);
+/// Build a publishable plugin package.
+pub async fn package(path: Option<&str>, publisher: &str) -> Result<()> {
+    let plugin_dir = path
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().expect("current directory"));
 
-    if results.is_empty() {
-        println!("No plugins found.");
-    } else {
-        for entry in results {
-            println!(
-                "  {} - {} [{}]",
-                entry.name,
-                entry.description,
-                entry.tags.join(", ")
-            );
-            println!("    source: {}", entry.source);
-        }
-    }
+    let plugin = package_mod::PluginToml::load(&plugin_dir)?;
+    let wasm_path = package_mod::built_wasm_path(&plugin_dir, &plugin.plugin.name)?;
+    let wasm = std::fs::read(&wasm_path)
+        .with_context(|| format!("Failed to read {}", wasm_path.display()))?;
+
+    let manifest = package_mod::build_manifest(&plugin, publisher, &wasm)?;
+    let built = package_mod::write_package(&plugin_dir.join("dist"), &manifest, &wasm)?;
+
+    println!(
+        "Packaged {} v{}",
+        manifest.qualified_name(),
+        manifest.version
+    );
+    println!("  {}", built.wasm_path.display());
+    println!("  {}", built.manifest_path.display());
+    println!("  sha256: {}", manifest.sha256);
+    Ok(())
+}
+
+/// Add a built package to a registry checkout.
+pub async fn publish(path: Option<&str>, registry: &str, base_url: &str) -> Result<()> {
+    let plugin_dir = path
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().expect("current directory"));
+    let registry_root = std::path::PathBuf::from(registry);
+
+    let plugin = package_mod::PluginToml::load(&plugin_dir)?;
+    let dist = plugin_dir.join("dist");
+    let (wasm_name, manifest_name) =
+        package_mod::artifact_names(&plugin.plugin.name, &plugin.plugin.version);
+
+    let manifest_path = dist.join(&manifest_name);
+    let manifest_content = std::fs::read_to_string(&manifest_path).with_context(|| {
+        format!(
+            "No built package at {}. Run `slate package --publisher <name>` first.",
+            manifest_path.display()
+        )
+    })?;
+    let manifest = slate_plugin_manager::manifest::PublishedManifest::parse(&manifest_content)?;
+
+    // Re-verify the built module against its manifest so a stale dist/ can't be
+    // published with a hash that no longer matches the artifact.
+    let wasm = std::fs::read(dist.join(&wasm_name))
+        .with_context(|| format!("Failed to read {}", dist.join(&wasm_name).display()))?;
+    manifest.verify_bytes(&wasm)?;
+
+    let entry_path = package_mod::add_version_to_registry(
+        &registry_root,
+        &manifest,
+        base_url,
+        &plugin.plugin.tags,
+    )?;
+
+    let source = RegistrySource::load(&registry_root)?;
+    source.write_index(&registry_root, None)?;
+
+    println!(
+        "Published {} v{} to {}",
+        manifest.qualified_name(),
+        manifest.version,
+        entry_path.display()
+    );
+    println!("Upload these to {base_url}:");
+    println!("  {}", dist.join(&wasm_name).display());
+    println!("  {}", manifest_path.display());
     Ok(())
 }
 
@@ -682,17 +1031,47 @@ fn validate_wasm_binary(path: &std::path::Path) -> Vec<String> {
 }
 
 /// Resolve the WASM path for a widget entry (same logic as try_load_widget).
+/// Locate the wasm module for a widget type.
+///
+/// Registry plugins live under `<plugins dir>/<publisher>/<name>/<name>.wasm`; the
+/// `wasm:` scheme still points directly at a file for local development.
 fn resolve_wasm_path(widget_type: &str) -> Result<std::path::PathBuf> {
-    if widget_type.starts_with("wasm:") {
-        let path = widget_type.trim_start_matches("wasm:");
+    if let Some(path) = widget_type.strip_prefix("wasm:") {
         let path = shellexpand::tilde(path);
-        Ok(std::path::PathBuf::from(path.as_ref()))
-    } else {
-        let plugin_name = widget_type.split('/').next_back().unwrap_or(widget_type);
-        let plugins_dir = PluginInstaller::default_dir()?;
-        Ok(plugins_dir
-            .join(plugin_name)
-            .join(format!("{}.wasm", plugin_name)))
+        return Ok(std::path::PathBuf::from(path.as_ref()));
+    }
+
+    let plugin_ref = slate_plugin_manager::PluginRef::parse(widget_type)?;
+    let plugins_dir = PluginInstaller::default_dir()?;
+    Ok(plugins_dir
+        .join(&plugin_ref.publisher)
+        .join(&plugin_ref.name)
+        .join(format!("{}.wasm", plugin_ref.name)))
+}
+
+/// Permissions and supported OS list for a widget type.
+///
+/// Registry-installed plugins carry a published manifest, which is what the user
+/// approved; `wasm:` development plugins fall back to the authored plugin.toml.
+fn plugin_permissions_and_os(widget_type: &str) -> (Permissions, Vec<String>) {
+    if let Ok(plugin_ref) = slate_plugin_manager::PluginRef::parse(widget_type) {
+        if let Ok(dir) = PluginInstaller::default_dir() {
+            let installer = PluginInstaller::new(dir);
+            if let Ok(manifest) =
+                installer.installed_manifest(&plugin_ref.publisher, &plugin_ref.name)
+            {
+                return (manifest.permissions.clone(), manifest.os.clone());
+            }
+        }
+        return (Permissions::default(), Vec::new());
+    }
+
+    match resolve_wasm_path(widget_type)
+        .ok()
+        .and_then(|path| read_plugin_manifest(&path))
+    {
+        Some(manifest) => (manifest.permissions, manifest.plugin.os),
+        None => (Permissions::default(), Vec::new()),
     }
 }
 
@@ -718,6 +1097,17 @@ pub async fn check(config_path: Option<&str>) -> Result<()> {
     let mut errors = 0u32;
     let mut warnings = 0u32;
     let mut ok = 0u32;
+
+    // Reachability of each configured registry is reported up front: a plugin that
+    // "isn't installed" because its registry is unreachable is a different problem
+    // from one that was never declared.
+    let cache = RegistryCache::new(RegistryCache::default_dir()?);
+    let (registries, registry_problems) = ops::load_registries(&config, &cache, false).await;
+    println!("Checking registries... ✓ ({} reachable)", registries.len());
+    for (name, message) in &registry_problems {
+        println!("  ⚠ registry '{name}': {message}");
+        warnings += 1;
+    }
 
     for (i, entry) in config.widget.iter().enumerate() {
         let label = format!(
@@ -751,12 +1141,12 @@ pub async fn check(config_path: Option<&str>) -> Result<()> {
                 errors += 1;
             }
         } else {
-            // WASM plugin (local or GitHub-sourced)
+            // WASM plugin: local `wasm:` path or registry-installed.
             match resolve_wasm_path(&entry.widget_type) {
                 Ok(wasm_path) => {
                     if !wasm_path.exists() {
                         println!(
-                            "  {:2}. {} ✗ WASM file not found: {}",
+                            "  {:2}. {} ✗ not installed ({})",
                             i + 1,
                             label,
                             wasm_path.display()
@@ -765,23 +1155,17 @@ pub async fn check(config_path: Option<&str>) -> Result<()> {
                         continue;
                     }
 
-                    // Check OS support from plugin.toml
-                    if let Some(manifest) = read_plugin_manifest(&wasm_path) {
-                        if !manifest.plugin.os.is_empty() {
-                            let os = current_os();
-                            if !manifest.plugin.os.iter().any(|s| s == os) {
-                                let supported = manifest.plugin.os.join(", ");
-                                println!(
-                                    "  {:2}. {} ⊘ Not available on {} (supports: {})",
-                                    i + 1,
-                                    label,
-                                    os,
-                                    supported
-                                );
-                                warnings += 1;
-                                continue;
-                            }
-                        }
+                    let (permissions, supported_os) = plugin_permissions_and_os(&entry.widget_type);
+                    if !supported_os.is_empty() && !supported_os.iter().any(|s| s == current_os()) {
+                        println!(
+                            "  {:2}. {} ⊘ Not available on {} (supports: {})",
+                            i + 1,
+                            label,
+                            current_os(),
+                            supported_os.join(", ")
+                        );
+                        warnings += 1;
+                        continue;
                     }
 
                     let issues = validate_wasm_binary(&wasm_path);
@@ -792,12 +1176,7 @@ pub async fn check(config_path: Option<&str>) -> Result<()> {
 
                     if blocking.is_empty() {
                         // Try actual Extism instantiation
-                        match WasmPlugin::from_file(
-                            &wasm_path,
-                            read_plugin_manifest(&wasm_path)
-                                .map(|manifest| manifest.permissions)
-                                .unwrap_or_default(),
-                        ) {
+                        match WasmPlugin::from_file(&wasm_path, permissions) {
                             Ok(_) => {
                                 if issues.is_empty() {
                                     println!("  {:2}. {} ✓", i + 1, label);
@@ -1243,21 +1622,6 @@ mod tests {
     }
 
     #[test]
-    fn is_installable_excludes_builtin_and_lua_sources() {
-        assert!(is_installable("github.com/owner/repo"));
-        assert!(is_installable("wasm:plugins/clock.wasm"));
-        assert!(!is_installable("builtin:resource_usage"));
-        assert!(!is_installable("lua:~/.config/slate/script.lua"));
-    }
-
-    #[test]
-    fn plugin_display_name_uses_last_path_segment() {
-        assert_eq!(plugin_display_name("github.com/owner/repo"), "repo");
-        assert_eq!(plugin_display_name("clock"), "clock");
-        assert_eq!(plugin_display_name("a/b/c"), "c");
-    }
-
-    #[test]
     fn load_widget_or_error_reports_settings_interpolation_failure() {
         let entry = WidgetEntry {
             widget_type: "builtin:clock".to_string(),
@@ -1684,12 +2048,16 @@ mod tests {
 
         let expected = PluginInstaller::default_dir()
             .unwrap()
-            .join("repo")
-            .join("repo.wasm");
+            .join("slate")
+            .join("weather")
+            .join("weather.wasm");
         assert_eq!(
-            resolve_wasm_path("github.com/owner/repo").unwrap(),
+            resolve_wasm_path("plugin:official/slate/weather").unwrap(),
             expected
         );
+
+        let err = resolve_wasm_path("github.com/owner/repo").unwrap_err();
+        assert!(err.to_string().contains("no longer supported"));
     }
 
     #[test]
@@ -1878,10 +2246,36 @@ position = {{ row = 0, col = 0 }}
     }
 
     #[test]
-    fn load_widget_or_error_uses_repo_name_for_uninstalled_github_plugins() {
+    fn load_widget_or_error_reports_uninstalled_registry_plugins() {
         let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempdir().unwrap();
         let _env = EnvGuard::redirect_to(dir.path());
+        let entry = WidgetEntry {
+            widget_type: "plugin:official/slate/weather".to_string(),
+            position: Position {
+                row: 0,
+                col: 0,
+                row_span: 1,
+                col_span: 1,
+            },
+            refresh_interval: None,
+            settings: Default::default(),
+            settings_error: None,
+        };
+
+        let mut widget = load_widget_or_error(&entry, widget_config());
+        assert_eq!(widget.metadata().name, "weather");
+        match widget.refresh() {
+            WidgetContent::Text { content, .. } => {
+                assert!(content.contains("Plugin load error"));
+                assert!(content.contains("not installed"));
+            }
+            other => panic!("expected text content, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn load_widget_or_error_rejects_legacy_github_sources() {
         let entry = WidgetEntry {
             widget_type: "github.com/example/slate-weather".to_string(),
             position: Position {
@@ -1896,11 +2290,9 @@ position = {{ row = 0, col = 0 }}
         };
 
         let mut widget = load_widget_or_error(&entry, widget_config());
-        assert_eq!(widget.metadata().name, "slate-weather");
         match widget.refresh() {
             WidgetContent::Text { content, .. } => {
-                assert!(content.contains("Plugin load error"));
-                assert!(content.contains("not installed"));
+                assert!(content.contains("no longer supported"));
             }
             other => panic!("expected text content, got {other:?}"),
         }
@@ -2033,12 +2425,12 @@ position = {{ row = 0, col = 0 }}
     }
 
     #[test]
-    fn try_load_widget_rejects_uninstalled_github_plugins() {
+    fn try_load_widget_rejects_uninstalled_registry_plugins() {
         let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempdir().unwrap();
         let _env = EnvGuard::redirect_to(dir.path());
         let entry = WidgetEntry {
-            widget_type: "github.com/example/slate-weather".to_string(),
+            widget_type: "plugin:official/slate/weather".to_string(),
             position: Position {
                 row: 0,
                 col: 0,
@@ -2051,10 +2443,32 @@ position = {{ row = 0, col = 0 }}
         };
 
         let error = match try_load_widget(&entry, widget_config()) {
-            Ok(_) => panic!("expected missing GitHub plugin"),
+            Ok(_) => panic!("expected missing plugin"),
             Err(error) => error,
         };
         assert!(error.to_string().contains("not installed"));
+    }
+
+    #[test]
+    fn try_load_widget_rejects_legacy_and_unqualified_sources() {
+        for widget_type in ["github.com/example/weather", "plugin:weather"] {
+            let entry = WidgetEntry {
+                widget_type: widget_type.to_string(),
+                position: Position {
+                    row: 0,
+                    col: 0,
+                    row_span: 1,
+                    col_span: 1,
+                },
+                refresh_interval: None,
+                settings: Default::default(),
+                settings_error: None,
+            };
+            assert!(
+                try_load_widget(&entry, widget_config()).is_err(),
+                "expected {widget_type} to be rejected"
+            );
+        }
     }
 
     #[test]
@@ -2094,15 +2508,17 @@ position = {{ row = 0, col = 0 }}
     }
 
     #[test]
-    fn try_load_widget_loads_installed_github_stub_wasm_plugin() {
+    fn try_load_widget_loads_an_installed_registry_plugin_with_manifest_permissions() {
         let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
         let dir = tempdir().unwrap();
         let _env = EnvGuard::redirect_to(dir.path());
 
-        let plugin_name = "slate-clock";
-        let plugin_dir = PluginInstaller::default_dir().unwrap().join(plugin_name);
+        let plugin_dir = PluginInstaller::default_dir()
+            .unwrap()
+            .join("slate")
+            .join("clock");
         std::fs::create_dir_all(&plugin_dir).unwrap();
-        let wasm_path = plugin_dir.join(format!("{plugin_name}.wasm"));
+        let wasm_path = plugin_dir.join("clock.wasm");
         write_wasm(
             &wasm_path,
             r#"
@@ -2114,8 +2530,28 @@ position = {{ row = 0, col = 0 }}
             "#,
         );
 
+        let manifest = slate_plugin_manager::manifest::PublishedManifest {
+            schema_version: 1,
+            publisher: "slate".to_string(),
+            name: "clock".to_string(),
+            version: "1.0.0".to_string(),
+            description: "Clock".to_string(),
+            authors: vec![],
+            license: None,
+            homepage: None,
+            slate_api: 1,
+            os: vec![],
+            sha256: slate_plugin_manager::manifest::sha256_hex(&std::fs::read(&wasm_path).unwrap()),
+            permissions: Default::default(),
+        };
+        std::fs::write(
+            plugin_dir.join("clock.slate.toml"),
+            manifest.to_toml().unwrap(),
+        )
+        .unwrap();
+
         let entry = WidgetEntry {
-            widget_type: format!("github.com/example/{plugin_name}"),
+            widget_type: "plugin:official/slate/clock".to_string(),
             position: Position {
                 row: 0,
                 col: 0,
@@ -2128,11 +2564,72 @@ position = {{ row = 0, col = 0 }}
         };
 
         let mut widget = try_load_widget(&entry, widget_config()).unwrap();
-        assert_eq!(widget.metadata().name, plugin_name);
+        assert_eq!(widget.metadata().name, "clock");
         match widget.refresh() {
             WidgetContent::Text { content, .. } => assert_eq!(content, ""),
             other => panic!("expected text content, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn try_load_widget_rejects_an_installed_plugin_that_excludes_this_os() {
+        let _lock = env_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let dir = tempdir().unwrap();
+        let _env = EnvGuard::redirect_to(dir.path());
+
+        let plugin_dir = PluginInstaller::default_dir()
+            .unwrap()
+            .join("slate")
+            .join("clock");
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        write_wasm(
+            &plugin_dir.join("clock.wasm"),
+            r#"(module (memory (export "memory") 1))"#,
+        );
+
+        let unsupported = if current_os() == "linux" {
+            "macos"
+        } else {
+            "linux"
+        };
+        let manifest = slate_plugin_manager::manifest::PublishedManifest {
+            schema_version: 1,
+            publisher: "slate".to_string(),
+            name: "clock".to_string(),
+            version: "1.0.0".to_string(),
+            description: "Clock".to_string(),
+            authors: vec![],
+            license: None,
+            homepage: None,
+            slate_api: 1,
+            os: vec![unsupported.to_string()],
+            sha256: slate_plugin_manager::manifest::sha256_hex(b"clock"),
+            permissions: Default::default(),
+        };
+        std::fs::write(
+            plugin_dir.join("clock.slate.toml"),
+            manifest.to_toml().unwrap(),
+        )
+        .unwrap();
+
+        let entry = WidgetEntry {
+            widget_type: "plugin:official/slate/clock".to_string(),
+            position: Position {
+                row: 0,
+                col: 0,
+                row_span: 1,
+                col_span: 1,
+            },
+            refresh_interval: None,
+            settings: Default::default(),
+            settings_error: None,
+        };
+
+        let error = match try_load_widget(&entry, widget_config()) {
+            Ok(_) => panic!("expected unsupported OS to be rejected"),
+            Err(error) => error,
+        };
+        assert!(error.to_string().contains("does not support"));
     }
 
     #[tokio::test]
@@ -2328,12 +2825,12 @@ position = {{ row = 0, col = 1 }}
         let _restore = FileRestoreGuard::new(SlateConfig::default_path().unwrap());
         write_default_config("[[widget]]\ntype = ");
 
-        let install_error = install().await.unwrap_err();
+        let install_error = install(None, false, true).await.unwrap_err();
         assert!(install_error
             .to_string()
             .contains("Failed to parse slate.toml"));
 
-        let update_error = update().await.unwrap_err();
+        let update_error = update(None, true).await.unwrap_err();
         assert!(update_error
             .to_string()
             .contains("Failed to parse slate.toml"));
@@ -2371,49 +2868,35 @@ position = {{ row = 0, col = 1 }}
         let _restore = FileRestoreGuard::new(Lockfile::default_path().unwrap());
 
         let plugins_dir = PluginInstaller::default_dir().unwrap();
-        let plugin_name = "slate-cli-test-plugin";
-        std::fs::create_dir_all(plugins_dir.join(plugin_name)).unwrap();
-        std::fs::write(
-            plugins_dir
-                .join(plugin_name)
-                .join(format!("{plugin_name}.wasm")),
-            b"wasm",
-        )
-        .unwrap();
+        let publisher = "slate";
+        let plugin_name = "test-plugin";
+        let qualified = format!("{publisher}/{plugin_name}");
+        let plugin_dir = plugins_dir.join(publisher).join(plugin_name);
+        std::fs::create_dir_all(&plugin_dir).unwrap();
+        std::fs::write(plugin_dir.join(format!("{plugin_name}.wasm")), b"wasm").unwrap();
 
-        let mut lockfile = Lockfile::default();
-        lockfile.lock(
-            plugin_name,
-            slate_plugin_manager::lockfile::LockedPlugin {
-                source: "github.com/slate-community/slate-cli-test-plugin".to_string(),
-                version: "1.0.0".to_string(),
-                sha256: "hash".to_string(),
-                permissions_hash: None,
-            },
-        );
+        let reference = format!("plugin:official/{qualified}");
+        let locked = slate_plugin_manager::lockfile::LockedPlugin {
+            registry: "official".to_string(),
+            name: qualified.clone(),
+            version: "1.0.0".to_string(),
+            artifact_url: "https://example.test/p.wasm".to_string(),
+            sha256: "hash".to_string(),
+            permissions_hash: "permhash".to_string(),
+        };
+
         let lockfile_path = Lockfile::default_path().unwrap();
+        let mut lockfile = Lockfile::default();
+        lockfile.lock(&reference, locked);
         lockfile.save_to(&lockfile_path).unwrap();
-        assert!(plugins_dir.join(plugin_name).exists());
-
-        Lockfile::default().save_default().unwrap();
-        let mut lockfile = Lockfile::load_from(&lockfile_path).unwrap();
-        lockfile.lock(
-            plugin_name,
-            slate_plugin_manager::lockfile::LockedPlugin {
-                source: "github.com/slate-community/slate-cli-test-plugin".to_string(),
-                version: "1.0.0".to_string(),
-                sha256: "hash".to_string(),
-                permissions_hash: None,
-            },
-        );
-        lockfile.save_to(&lockfile_path).unwrap();
+        assert!(plugin_dir.exists());
 
         list().await.unwrap();
-        remove(plugin_name).await.unwrap();
+        remove(&qualified).await.unwrap();
 
-        assert!(!plugins_dir.join(plugin_name).exists());
+        assert!(!plugin_dir.exists());
         let updated_lockfile = Lockfile::load_from(&lockfile_path).unwrap();
-        assert!(updated_lockfile.get(plugin_name).is_none());
+        assert!(updated_lockfile.get(&reference).is_none());
     }
 
     #[tokio::test]

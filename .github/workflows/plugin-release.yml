@@ -1,0 +1,78 @@
+name: Plugin Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      plugin:
+        description: 'Plugin directory name under plugins/ (e.g. clock)'
+        required: true
+        type: string
+      publisher:
+        description: 'Publisher namespace'
+        required: true
+        default: 'slate'
+        type: string
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Build and release ${{ inputs.plugin }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build CLI
+        run: cargo build -p slate-cli
+
+      - name: Build plugin WASM
+        env:
+          PLUGIN: ${{ inputs.plugin }}
+        run: |
+          cargo build \
+            --manifest-path "plugins/$PLUGIN/Cargo.toml" \
+            --target wasm32-wasip1 \
+            --release
+
+      - name: Package plugin
+        env:
+          PLUGIN: ${{ inputs.plugin }}
+          PUBLISHER: ${{ inputs.publisher }}
+        run: |
+          cargo run -p slate-cli -- package "plugins/$PLUGIN" \
+            --publisher "$PUBLISHER"
+
+      - name: Read plugin version
+        id: version
+        env:
+          PLUGIN: ${{ inputs.plugin }}
+        run: |
+          VERSION=$(grep '^version' "plugins/$PLUGIN/plugin.toml" | head -1 | sed 's/.*= *"\(.*\)"/\1/')
+          if [ -z "$VERSION" ]; then
+            echo "::error::Could not read version from plugins/$PLUGIN/plugin.toml"
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "tag=$PLUGIN-v$VERSION" >> "$GITHUB_OUTPUT"
+
+      - name: Upload dist as workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ inputs.plugin }}-${{ steps.version.outputs.version }}
+          path: plugins/${{ inputs.plugin }}/dist/
+
+      - name: Create GitHub release and upload assets
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: ${{ inputs.plugin }} v${{ steps.version.outputs.version }}
+          files: plugins/${{ inputs.plugin }}/dist/*

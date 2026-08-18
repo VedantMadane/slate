@@ -165,7 +165,89 @@ plumbing required. Note that this state is in-memory only and is lost when Slate
 state that must survive restarts, use a WASM plugin with the `storage` permission (see
 `plugins/pomodoro`).
 
-## Publishing
+## Publishing to a Registry
 
-1. Create a GitHub release with your `.wasm` file as an asset
-2. Submit a PR to `slate-community/slate-registry` adding your plugin entry
+Once your plugin is working, you can share it through any Slate registry. The process is:
+
+1. **Build** the WASM module.
+2. **Package** — `slate package` derives the published manifest from `plugin.toml` and the built
+   module.
+3. **Upload** the two output files to a web-accessible location.
+4. **Publish** — `slate publish` adds the new version to a registry checkout.
+5. **Open a PR** to the registry.
+
+### Step 1 — Build
+
+```bash
+cargo build --target wasm32-wasip1 --release
+```
+
+### Step 2 — Package
+
+```bash
+# From your plugin directory:
+slate package --publisher <your-namespace>
+```
+
+This produces two files in `dist/`:
+
+- `<name>-<version>.wasm` — the WASM module (copied verbatim from the build output)
+- `<name>-<version>.slate.toml` — the published manifest (derived from `plugin.toml` plus the
+  module's SHA256)
+
+The `--publisher` flag is the registry namespace you have claimed. It becomes the `publisher`
+field in the published manifest and determines where the plugin file lands in the registry
+checkout (`plugins/<publisher>/<name>.toml`).
+
+### Step 3 — Upload artifacts
+
+Upload both files from `dist/` to any stable HTTP(S) location (GitHub Releases, S3, a static
+file server). Note the base URL — you will pass it to `slate publish`.
+
+### Step 4 — Add to a registry checkout
+
+Clone or fork the registry, then run `slate publish` from your plugin directory:
+
+```bash
+slate publish --registry ./registry --base-url https://cdn.example.com/plugins
+```
+
+This writes (or updates) `registry/plugins/<publisher>/<name>.toml` and inserts the new version
+block at the top — newer versions are listed first so the resolver finds the latest one quickly.
+
+Regenerate `index.toml`:
+
+```bash
+slate registry build ./registry
+```
+
+### Step 5 — Open a PR
+
+Commit the plugin file and the updated `index.toml`, then open a pull request. The registry's CI
+validates the file format and checks that `index.toml` is up to date.
+
+### `plugin.toml` fields used during packaging
+
+`slate package` reads the following fields from `plugin.toml`:
+
+| Field | Required | Published as |
+|-------|----------|-------------|
+| `[plugin] name` | yes | `name` in manifest; determines filename |
+| `[plugin] description` | yes | `description` in manifest and registry entry |
+| `[plugin] version` | yes | `version` in manifest |
+| `[plugin] author` | no | `authors` list in manifest (single value) |
+| `[plugin] homepage` | no | `homepage` in manifest |
+| `[plugin] license` | no | `license` in manifest |
+| `[plugin] os` | no | `os` list; empty means "any OS" |
+| `[plugin] tags` | no | Copied to registry entry (must be alphabetical) |
+| `[permissions] ...` | no | Shown to users before install; enforced at runtime |
+
+### `slate_api` — plugin ABI compatibility
+
+The published manifest includes a `slate_api` field that records which host ABI version the
+plugin was built against. The current value is `1`. Slate will refuse to install a plugin
+whose `slate_api` is higher than the version it understands, so users always see a clear
+"upgrade slate" message rather than a crash.
+
+You do not set `slate_api` manually — `slate package` fills it in from the current build's
+constant (`SLATE_API_VERSION = 1`).

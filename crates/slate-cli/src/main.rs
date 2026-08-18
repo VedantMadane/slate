@@ -5,6 +5,9 @@ use tracing_subscriber::{fmt, layer::SubscriberExt, util::SubscriberInitExt, Env
 mod builtins;
 mod commands;
 mod docs;
+mod marketplace_host;
+mod ops;
+mod package;
 
 /// Get the slate config directory path.
 fn dirs_config_dir() -> Option<std::path::PathBuf> {
@@ -59,25 +62,69 @@ enum Commands {
         #[arg(long, default_value_t = 8787)]
         port: u16,
     },
-    /// Install all declared plugins
-    Install,
-    /// Update plugins to latest compatible versions
-    Update,
+    /// Install declared plugins, or a specific one
+    Install {
+        /// Plugin to install, as <registry>/<publisher>/<name>[@<version>]
+        plugin: Option<String>,
+        /// Install exactly what the lockfile pins, without re-resolving
+        #[arg(long)]
+        locked: bool,
+        /// Skip the permission confirmation prompt
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Update plugins to the latest published versions
+    Update {
+        /// Plugin to update, as <registry>/<publisher>/<name>
+        plugin: Option<String>,
+        /// Skip the permission confirmation prompt
+        #[arg(short, long)]
+        yes: bool,
+    },
     /// Show available plugin updates
     Outdated,
     /// List installed plugins
     List,
+    /// Show details about a plugin in a registry
+    Info {
+        /// Plugin to describe, as <registry>/<publisher>/<name>
+        plugin: String,
+    },
     /// Remove a plugin
     Remove {
-        /// Plugin name to remove
+        /// Plugin to remove, as <registry>/<publisher>/<name> or <publisher>/<name>
         name: String,
+    },
+    /// Manage plugin registries
+    Registry {
+        #[command(subcommand)]
+        command: RegistryCommands,
+    },
+    /// Build a publishable plugin package
+    Package {
+        /// Path to plugin directory (default: current directory)
+        path: Option<String>,
+        /// Publisher namespace to publish under
+        #[arg(long)]
+        publisher: String,
+    },
+    /// Add a built package to a registry checkout
+    Publish {
+        /// Path to plugin directory (default: current directory)
+        path: Option<String>,
+        /// Path to a local registry checkout
+        #[arg(long)]
+        registry: String,
+        /// Base URL the built artifacts will be served from
+        #[arg(long)]
+        base_url: String,
     },
     /// Scaffold a new plugin project
     Create {
         /// Plugin name
         name: String,
     },
-    /// Search the plugin registry
+    /// Search configured registries
     Search {
         /// Search query
         query: String,
@@ -106,6 +153,29 @@ enum Commands {
         /// Auto-generate [config] section from source code
         #[arg(long)]
         fix: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum RegistryCommands {
+    /// List configured registries
+    List,
+    /// Add a registry to the config
+    Add {
+        /// Short name used to qualify plugin references
+        name: String,
+        /// URL or path of the registry's index.toml
+        url: String,
+    },
+    /// Remove a registry from the config
+    Remove {
+        /// Registry name
+        name: String,
+    },
+    /// Regenerate index.toml from a registry checkout
+    Build {
+        /// Path to the registry checkout (default: current directory)
+        path: Option<String>,
     },
 }
 
@@ -171,11 +241,30 @@ async fn main() -> Result<()> {
         Some(Commands::Serve { config, host, port }) => {
             commands::serve(config.as_deref(), &host, port).await
         }
-        Some(Commands::Install) => commands::install().await,
-        Some(Commands::Update) => commands::update().await,
+        Some(Commands::Install {
+            plugin,
+            locked,
+            yes,
+        }) => commands::install(plugin.as_deref(), locked, yes).await,
+        Some(Commands::Update { plugin, yes }) => commands::update(plugin.as_deref(), yes).await,
         Some(Commands::Outdated) => commands::outdated().await,
         Some(Commands::List) => commands::list().await,
+        Some(Commands::Info { plugin }) => commands::info(&plugin).await,
         Some(Commands::Remove { name }) => commands::remove(&name).await,
+        Some(Commands::Registry { command }) => match command {
+            RegistryCommands::List => commands::registry_list().await,
+            RegistryCommands::Add { name, url } => commands::registry_add(&name, &url).await,
+            RegistryCommands::Remove { name } => commands::registry_remove(&name).await,
+            RegistryCommands::Build { path } => commands::registry_build(path.as_deref()),
+        },
+        Some(Commands::Package { path, publisher }) => {
+            commands::package(path.as_deref(), &publisher).await
+        }
+        Some(Commands::Publish {
+            path,
+            registry,
+            base_url,
+        }) => commands::publish(path.as_deref(), &registry, &base_url).await,
         Some(Commands::Create { name }) => commands::create(&name).await,
         Some(Commands::Search { query }) => commands::search(&query).await,
         Some(Commands::Migrate { path }) => commands::migrate(&path).await,
@@ -240,6 +329,114 @@ mod tests {
         assert!(matches!(
             cli.command,
             Some(Commands::Check { config: Some(path) }) if path == "custom.toml"
+        ));
+    }
+
+    #[test]
+    fn cli_parses_qualified_install_arguments() {
+        let cli = Cli::parse_from(["slate", "install"]);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Install {
+                plugin: None,
+                locked: false,
+                yes: false
+            })
+        ));
+
+        let cli = Cli::parse_from(["slate", "install", "official/slate/weather@1.2.0", "--yes"]);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Install { plugin: Some(p), yes: true, .. })
+                if p == "official/slate/weather@1.2.0"
+        ));
+
+        let cli = Cli::parse_from(["slate", "install", "--locked"]);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Install { locked: true, .. })
+        ));
+    }
+
+    #[test]
+    fn cli_parses_update_and_info() {
+        let cli = Cli::parse_from(["slate", "update", "official/slate/weather"]);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Update { plugin: Some(p), yes: false }) if p == "official/slate/weather"
+        ));
+
+        let cli = Cli::parse_from(["slate", "info", "official/slate/weather"]);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Info { plugin }) if plugin == "official/slate/weather"
+        ));
+    }
+
+    #[test]
+    fn cli_parses_registry_subcommands() {
+        let cli = Cli::parse_from(["slate", "registry", "list"]);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Registry {
+                command: RegistryCommands::List
+            })
+        ));
+
+        let cli = Cli::parse_from([
+            "slate",
+            "registry",
+            "add",
+            "work",
+            "https://work.example/index.toml",
+        ]);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Registry {
+                command: RegistryCommands::Add { name, url }
+            }) if name == "work" && url == "https://work.example/index.toml"
+        ));
+
+        let cli = Cli::parse_from(["slate", "registry", "remove", "work"]);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Registry {
+                command: RegistryCommands::Remove { name }
+            }) if name == "work"
+        ));
+
+        let cli = Cli::parse_from(["slate", "registry", "build", "./registry"]);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Registry {
+                command: RegistryCommands::Build { path: Some(p) }
+            }) if p == "./registry"
+        ));
+    }
+
+    #[test]
+    fn cli_parses_package_and_publish() {
+        let cli = Cli::parse_from(["slate", "package", "--publisher", "slate"]);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Package { path: None, publisher }) if publisher == "slate"
+        ));
+
+        let cli = Cli::parse_from([
+            "slate",
+            "publish",
+            "plugins/weather",
+            "--registry",
+            "./registry",
+            "--base-url",
+            "https://example.test/dl",
+        ]);
+        assert!(matches!(
+            cli.command,
+            Some(Commands::Publish { path: Some(p), registry, base_url })
+                if p == "plugins/weather"
+                    && registry == "./registry"
+                    && base_url == "https://example.test/dl"
         ));
     }
 }

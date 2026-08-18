@@ -1,0 +1,6 @@
+plugin = []
+
+[registry]
+name = "official"
+description = "The official Slate plugin registry, maintained by the Slate core team."
+schema_version = 1

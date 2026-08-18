@@ -16,10 +16,11 @@ use crate::config::{ConfigWarning, SlateConfig};
 use crate::dashboard::{refresh_widget_content, Dashboard, WidgetInstance};
 use crate::keybindings::reserved_keybinding;
 use crate::layout::{compute_grid, compute_widget_area, FocusPosition};
+use crate::marketplace::{Marketplace, MarketplaceKey, MarketplaceRequest};
 use crate::notifications::UpdateNotifications;
 use crate::render::{
-    render_config_warnings_modal, render_input_bar, render_status_bar, render_widget,
-    render_widget_help_modal, render_widget_with_scroll,
+    render_config_warnings_modal, render_input_bar, render_marketplace, render_status_bar,
+    render_widget, render_widget_help_modal, render_widget_with_scroll,
 };
 
 /// Active text-input prompt state.
@@ -28,6 +29,9 @@ struct InputMode {
     action_id: String,
     buffer: String,
 }
+
+/// Handles marketplace requests on behalf of the app, performing the actual IO.
+pub type RequestHandler<'a> = &'a mut dyn FnMut(&mut Marketplace, MarketplaceRequest);
 
 /// The main Slate application.
 pub struct App {
@@ -44,6 +48,10 @@ pub struct App {
     config_warnings: Vec<ConfigWarning>,
     /// Whether the config warnings overlay is displayed.
     warnings_visible: bool,
+    /// Plugin marketplace overlay, present only while it is open.
+    marketplace: Option<Marketplace>,
+    /// Marketplace actions awaiting the host binary, which owns network and IO.
+    pending_requests: Vec<MarketplaceRequest>,
 }
 
 impl App {
@@ -64,7 +72,30 @@ impl App {
             help_visible: false,
             config_warnings,
             warnings_visible: false,
+            marketplace: None,
+            pending_requests: Vec::new(),
         }
+    }
+
+    /// The open marketplace overlay, if any.
+    pub fn marketplace(&self) -> Option<&Marketplace> {
+        self.marketplace.as_ref()
+    }
+
+    pub fn marketplace_mut(&mut self) -> Option<&mut Marketplace> {
+        self.marketplace.as_mut()
+    }
+
+    /// Open the marketplace overlay.
+    pub fn open_marketplace(&mut self) {
+        self.marketplace = Some(Marketplace::new());
+        self.pending_requests
+            .push(MarketplaceRequest::RefreshRegistries);
+    }
+
+    /// Drain marketplace actions for the host to perform.
+    pub fn take_requests(&mut self) -> Vec<MarketplaceRequest> {
+        std::mem::take(&mut self.pending_requests)
     }
 
     /// Non-fatal config problems detected at startup.
@@ -100,15 +131,79 @@ impl App {
         self.notifications = notifications;
     }
 
+    /// Route a key to the marketplace overlay, closing it on Escape at top level.
+    fn handle_marketplace_key(&mut self, key: KeyEvent) {
+        let market_key = match key.code {
+            KeyCode::Up => MarketplaceKey::Up,
+            KeyCode::Down => MarketplaceKey::Down,
+            KeyCode::Enter => MarketplaceKey::Enter,
+            KeyCode::Esc => MarketplaceKey::Escape,
+            KeyCode::Backspace => MarketplaceKey::Backspace,
+            KeyCode::Char(ch) => MarketplaceKey::Char(ch),
+            _ => return,
+        };
+
+        let Some(market) = self.marketplace.as_mut() else {
+            return;
+        };
+
+        // Escape closes the overlay only from the top level; deeper views back out
+        // one step at a time so a mis-press can't discard a confirmation screen.
+        if matches!(market_key, MarketplaceKey::Escape) && market.escape_closes_overlay() {
+            self.marketplace = None;
+            return;
+        }
+
+        // 'q' is quit everywhere else, so it must not fall through to the app while
+        // the overlay is open and the user might be typing a search.
+        if matches!(market_key, MarketplaceKey::Char('q')) && market.escape_closes_overlay() {
+            self.marketplace = None;
+            return;
+        }
+
+        if let Some(request) = market.handle_key(market_key) {
+            self.pending_requests.push(request);
+        }
+    }
+
+    /// Hand queued marketplace requests to the host handler.
+    ///
+    /// Requests are dropped if the overlay was closed before they ran, so a
+    /// closed overlay can't trigger surprise installs.
+    pub fn service_requests(&mut self, handler: RequestHandler) {
+        let requests = self.take_requests();
+        if requests.is_empty() {
+            return;
+        }
+        let Some(market) = self.marketplace.as_mut() else {
+            return;
+        };
+        for request in requests {
+            handler(market, request);
+        }
+    }
+
     /// Run the main TUI loop.
     pub fn run(&mut self) -> Result<()> {
+        self.run_inner(None)
+    }
+
+    /// Run the main TUI loop, servicing marketplace requests with `handler`.
+    ///
+    /// The handler runs on the UI thread between frames, so it must not block for
+    /// long; the binary uses it to drive short async installs to completion.
+    pub fn run_with_handler(&mut self, handler: RequestHandler) -> Result<()> {
+        self.run_inner(Some(handler))
+    }
+
+    fn run_inner(&mut self, handler: Option<RequestHandler>) -> Result<()> {
         enable_raw_mode()?;
         let mut stdout = io::stdout();
         execute!(stdout, EnterAlternateScreen, crossterm::cursor::Hide)?;
         let backend = CrosstermBackend::new(stdout);
         let mut terminal = Terminal::new(backend)?;
 
-        let result = self.main_loop(&mut terminal);
+        let result = self.main_loop(&mut terminal, handler);
 
         // Restore terminal state fully
         disable_raw_mode()?;
@@ -122,11 +217,19 @@ impl App {
         result
     }
 
-    fn main_loop(&mut self, terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
+    fn main_loop(
+        &mut self,
+        terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+        mut handler: Option<RequestHandler>,
+    ) -> Result<()> {
         self.ensure_focus_hook_fired();
 
         while self.running {
             self.dashboard.refresh_due(Some(&self.focus));
+
+            if let Some(handler) = handler.as_deref_mut() {
+                self.service_requests(handler);
+            }
 
             // Draw
             terminal.draw(|frame| {
@@ -213,6 +316,10 @@ impl App {
                 if self.warnings_visible {
                     render_config_warnings_modal(frame, frame.area(), &self.config_warnings);
                 }
+
+                if let Some(market) = &self.marketplace {
+                    render_marketplace(frame, frame.area(), market);
+                }
             })?;
 
             // Handle input (poll with timeout for refresh)
@@ -276,6 +383,11 @@ impl App {
                 }
                 _ => return,
             }
+        }
+
+        if self.marketplace.is_some() {
+            self.handle_marketplace_key(key);
+            return;
         }
 
         if self.warnings_visible {
@@ -373,6 +485,7 @@ impl App {
             KeyCode::Char('w') if !self.config_warnings.is_empty() => {
                 self.warnings_visible = true;
             }
+            KeyCode::Char('p') => self.open_marketplace(),
             KeyCode::Char('q') => self.running = false,
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.running = false;
@@ -1047,6 +1160,138 @@ mod tests {
         let widget = MockTableWidget::new(last_action, action);
         app.add_widget(Box::new(widget), 0, 0, 1, 1, Some(300), None);
         app
+    }
+
+    #[test]
+    fn p_opens_the_marketplace_and_requests_registries() {
+        let mut app = App::new(SlateConfig::default());
+        assert!(app.marketplace().is_none());
+
+        app.handle_key(make_key(KeyCode::Char('p')));
+        assert!(app.marketplace().is_some());
+        assert_eq!(
+            app.take_requests(),
+            vec![MarketplaceRequest::RefreshRegistries]
+        );
+    }
+
+    #[test]
+    fn escape_closes_the_marketplace_from_the_browse_view() {
+        let mut app = App::new(SlateConfig::default());
+        app.handle_key(make_key(KeyCode::Char('p')));
+        app.handle_key(make_key(KeyCode::Esc));
+        assert!(app.marketplace().is_none());
+    }
+
+    #[test]
+    fn q_closes_the_marketplace_without_quitting_the_app() {
+        let mut app = App::new(SlateConfig::default());
+        app.handle_key(make_key(KeyCode::Char('p')));
+        app.handle_key(make_key(KeyCode::Char('q')));
+
+        assert!(app.marketplace().is_none());
+        assert!(app.running, "closing the overlay must not quit slate");
+    }
+
+    #[test]
+    fn q_typed_into_marketplace_search_does_not_close_it() {
+        let mut app = App::new(SlateConfig::default());
+        app.handle_key(make_key(KeyCode::Char('p')));
+        app.handle_key(make_key(KeyCode::Char('/')));
+        app.handle_key(make_key(KeyCode::Char('q')));
+
+        let market = app.marketplace().expect("overlay stays open while typing");
+        assert_eq!(market.query, "q");
+        assert!(app.running);
+    }
+
+    #[test]
+    fn escape_in_the_confirm_view_backs_out_without_closing_the_overlay() {
+        let mut app = App::new(SlateConfig::default());
+        app.handle_key(make_key(KeyCode::Char('p')));
+        app.take_requests();
+
+        app.marketplace_mut()
+            .unwrap()
+            .set_entries(vec![crate::marketplace::MarketplaceEntry {
+                reference: "plugin:official/slate/weather".to_string(),
+                registry: "official".to_string(),
+                name: "slate/weather".to_string(),
+                description: "Weather".to_string(),
+                tags: vec![],
+                latest_version: Some("1.0.0".to_string()),
+                permission_lines: vec![],
+                state: crate::marketplace::InstallState::NotInstalled,
+                in_config: false,
+            }]);
+
+        app.handle_key(make_key(KeyCode::Enter));
+        assert_eq!(
+            app.marketplace().unwrap().view,
+            crate::marketplace::MarketplaceView::Confirm
+        );
+
+        app.handle_key(make_key(KeyCode::Esc));
+        assert!(app.marketplace().is_some(), "Esc backs out one level only");
+        assert_eq!(
+            app.marketplace().unwrap().view,
+            crate::marketplace::MarketplaceView::Browse
+        );
+    }
+
+    #[test]
+    fn approving_an_install_queues_a_request_for_the_host() {
+        let mut app = App::new(SlateConfig::default());
+        app.handle_key(make_key(KeyCode::Char('p')));
+        app.take_requests();
+
+        app.marketplace_mut()
+            .unwrap()
+            .set_entries(vec![crate::marketplace::MarketplaceEntry {
+                reference: "plugin:official/slate/weather".to_string(),
+                registry: "official".to_string(),
+                name: "slate/weather".to_string(),
+                description: "Weather".to_string(),
+                tags: vec![],
+                latest_version: Some("1.0.0".to_string()),
+                permission_lines: vec!["  Network access: api.example".to_string()],
+                state: crate::marketplace::InstallState::NotInstalled,
+                in_config: false,
+            }]);
+
+        app.handle_key(make_key(KeyCode::Enter));
+        app.handle_key(make_key(KeyCode::Char('y')));
+
+        assert_eq!(
+            app.take_requests(),
+            vec![MarketplaceRequest::Install {
+                reference: "plugin:official/slate/weather".to_string()
+            }]
+        );
+    }
+
+    #[test]
+    fn marketplace_keys_do_not_reach_widgets_underneath() {
+        let mut app = test_app_with_list_widget(None);
+        app.handle_key(make_key(KeyCode::Char('p')));
+        app.take_requests();
+
+        // 'r' refreshes registries in the overlay; it must not refresh widgets.
+        app.handle_key(make_key(KeyCode::Char('r')));
+        assert_eq!(
+            app.take_requests(),
+            vec![MarketplaceRequest::RefreshRegistries]
+        );
+        assert!(app.marketplace().is_some());
+    }
+
+    #[test]
+    fn take_requests_drains_the_queue() {
+        let mut app = App::new(SlateConfig::default());
+        app.handle_key(make_key(KeyCode::Char('p')));
+
+        assert_eq!(app.take_requests().len(), 1);
+        assert!(app.take_requests().is_empty());
     }
 
     #[test]

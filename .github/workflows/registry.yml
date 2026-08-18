@@ -1,0 +1,39 @@
+name: Registry
+
+on:
+  pull_request:
+    paths:
+      - 'registry/**'
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate:
+    name: Validate registry
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build CLI
+        run: cargo build -p slate-cli
+
+      - name: Regenerate index.toml
+        run: cargo run -p slate-cli -- registry build registry
+
+      - name: Check index.toml is not stale
+        run: git diff --exit-code registry/index.toml
+
+      - name: Verify sha256 values are 64-char lowercase hex
+        run: |
+          bad=$(grep -r 'sha256' registry/plugins/ | grep -vE 'sha256 = "[0-9a-f]{64}"' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::Found sha256 values that are not 64-char lowercase hex strings:"
+            echo "$bad"
+            exit 1
+          fi
+          echo "All sha256 values look valid."

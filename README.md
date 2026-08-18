@@ -17,7 +17,7 @@ We loved wtfutil but wanted to start from a **blank slate** (pun intended) to ad
 - **9 WASM plugins (Rust)** — Clock, weather, HN, feeds, GitHub, IP info, URL check, Pomodoro, VCS
 - **4 WASM plugins (polyglot)** — Status pages (JS), iStats (Zig), wego (AssemblyScript), cmdrunner (Go)
 - **Lua scripting** — Quick personal widgets with zero compilation (brew outdated, docker ps, disk usage, git log, todo.txt), including fully **interactive**, key-driven widgets with no Rust code or recompilation involved. Treat Lua scripts as trusted local code, not distributable community plugins.
-- **Plugin manager** — Install from GitHub repos, lockfile-based versioning, update notifications
+- **Plugin registry** — Install from a curated registry with checksum pinning, permission review, lockfile versioning, and update notifications
 - **Interactive lists** — Navigate items with j/k, open links with Enter
 - **Vim-style navigation** — h/j/k/l, Tab cycling, focus management
 - **Read-only web view** — Serve the current dashboard to a browser or tablet
@@ -59,15 +59,15 @@ cols = 2
 type = "builtin:resource_usage"
 position = { row = 0, col = 0 }
 
+# Registry plugin (installed via `slate install`)
+[[widget]]
+type = "plugin:official/slate/hackernews"
+position = { row = 1, col = 0 }
+
 # Local WASM plugin
 [[widget]]
 type = "wasm:/path/to/slate_clock.wasm"
 position = { row = 0, col = 1 }
-
-# GitHub-hosted plugin (installed via `slate install`)
-[[widget]]
-type = "github.com/slate-community/slate-hackernews"
-position = { row = 1, col = 0 }
 
 # Lua script
 [[widget]]
@@ -125,16 +125,35 @@ a substituted value containing `${...}` is not expanded again.
 
 ### Plugin Management
 
+Plugins are installed from registries — curated indexes that record versions, checksums, and
+declared permissions. The official registry is available without any configuration. Press **`p`**
+while the dashboard is running to open the in-app marketplace overlay.
+
 ```bash
+slate search <query>   # Search configured registries
 slate install          # Install all declared plugins from config
 slate update           # Update to latest compatible versions
 slate outdated         # Show available updates
 slate list             # List installed plugins
 slate remove <name>    # Remove a plugin
-slate search <query>   # Search the plugin registry
 slate create <name>    # Scaffold a new plugin project
-slate serve            # Serve a read-only web dashboard
 ```
+
+To add a registry plugin to your config, use the `plugin:<registry>/<publisher>/<name>` reference
+form:
+
+```toml
+[[widget]]
+type = "plugin:official/slate/weather"
+position = { row = 0, col = 1 }
+api_key = "${OPENWEATHER_API_KEY}"
+```
+
+See [`docs/plugin-registry.md`](docs/plugin-registry.md) for the full guide, including security
+model, lockfile details, and how to host your own registry.
+
+If you have an older config that uses `type = "github.com/..."`, see
+[`docs/migrating-to-the-registry.md`](docs/migrating-to-the-registry.md).
 
 ### Creating a Plugin
 
