@@ -388,3 +388,7 @@ rustup target add wasm32-wasip1
 ## License
 
 MIT
+
+## Lint and formatting
+
+CI enforces `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` using the workspace configuration. Run both locally before opening a PR.

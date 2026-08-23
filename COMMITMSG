@@ -1,0 +1,7 @@
+fix: CI lint (cargo fmt --check) fails on base branch due to pre-existing f
+
+- README.md
+
+Fixes #2
+
+Signed-off-by: Vedant Madane <6527493+VedantMadane@users.noreply.github.com>
